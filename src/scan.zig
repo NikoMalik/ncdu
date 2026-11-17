@@ -144,11 +144,54 @@ const State = struct {
     }
 };
 
+const DirIter = if (@import("builtin").os.tag == .linux) struct {
+    fd: std.posix.fd_t,
+    buf: [8 * 1024]u8 align(@alignOf(std.os.linux.dirent64)) = undefined,
+    index: usize = 0,
+    end: usize = 0,
+
+    fn init(fd: std.fs.Dir) @This() {
+        return .{ .fd = fd.fd };
+    }
+
+    fn next(self: *@This()) !?[]const u8 {
+        const linux = std.os.linux;
+        while (true) {
+            if (self.index >= self.end) {
+                const rc = linux.getdents64(self.fd, &self.buf, self.buf.len);
+                switch (linux.E.init(rc)) {
+                    .SUCCESS => {},
+                    .NOENT => return null,
+                    else => return error.ReadError,
+                }
+                if (rc == 0) return null;
+                self.index = 0;
+                self.end = rc;
+            }
+            const ent: *align(1) linux.dirent64 = @ptrCast(&self.buf[self.index]);
+            self.index += ent.reclen;
+            const name = std.mem.sliceTo(@as([*:0]u8, @ptrCast(&ent.name)), 0);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            return name;
+        }
+    }
+} else struct {
+    it: std.fs.Dir.Iterator,
+
+    fn init(fd: std.fs.Dir) @This() {
+        return .{ .it = fd.iterate() };
+    }
+
+    fn next(self: *@This()) !?[]const u8 {
+        return if (try self.it.next()) |e| e.name else null;
+    }
+};
+
 const Dir = struct {
     fd: std.fs.Dir,
     dev: u64,
     pat: exclude.Patterns,
-    it: std.fs.Dir.Iterator,
+    it: DirIter,
     sink: *sink.Dir,
 
     fn create(fd: std.fs.Dir, dev: u64, pat: exclude.Patterns, s: *sink.Dir) *Dir {
@@ -158,7 +201,7 @@ const Dir = struct {
             .dev = dev,
             .pat = pat,
             .sink = s,
-            .it = fd.iterate(),
+            .it = DirIter.init(fd),
         };
         return d;
     }
@@ -260,17 +303,22 @@ const Thread = struct {
         while (t.state.waitPop()) |dir| {
             t.stack.append(main.allocator, dir) catch unreachable;
 
+            var cur: ?*Dir = null;
             while (t.stack.items.len > 0) {
                 const d = t.stack.items[t.stack.items.len - 1];
 
-                t.sink.setDir(d.sink);
+                if (cur != d) {
+                    t.sink.setDir(d.sink);
+                    cur = d;
+                }
 
                 const entry = d.it.next() catch blk: {
-                    dir.sink.setReadError(t.sink);
+                    d.sink.setReadError(t.sink);
                     break :blk null;
                 };
-                if (entry) |e| t.scanOne(d, e.name) else {
+                if (entry) |name| t.scanOne(d, name) else {
                     t.sink.setDir(null);
+                    cur = null;
                     t.stack.pop().?.destroy(t);
                 }
             }
