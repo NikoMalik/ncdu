@@ -17,6 +17,15 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    const translate_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translate_c.linkSystemLibrary("ncursesw", .{});
+    translate_c.linkSystemLibrary("zstd", .{});
+    main_mod.addImport("c", translate_c.createModule());
+
     if (strip) _strip(main_mod);
     main_mod.linkSystemLibrary("ncursesw", .{});
     main_mod.linkSystemLibrary("zstd", .{});
@@ -58,9 +67,7 @@ pub fn build(b: *std.Build) void {
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const run_step = b.step("run", "Run the app");
     run_step.dependOn(&run_cmd.step);
@@ -77,7 +84,8 @@ pub fn build(b: *std.Build) void {
 }
 
 fn strip_step(step: *std.Build.Step.Compile) void {
-    if (step.root_module.optimize != .Debug and step.root_module.optimize != .ReleaseSafe) {
+    const optimize = step.root_module.optimize.?;
+    if (optimize != .debug and optimize != .safe) {
         step.use_llvm = true;
         step.link_eh_frame_hdr = false;
         step.link_emit_relocs = false;
@@ -86,7 +94,7 @@ fn strip_step(step: *std.Build.Step.Compile) void {
         step.root_module.stack_check = false;
         step.root_module.stack_protector = false;
         step.pie = false;
-        if (step.root_module.optimize == .ReleaseSafe) step.bundle_ubsan_rt = true else step.bundle_ubsan_rt = false;
+        if (optimize == .safe) step.bundle_ubsan_rt = true else step.bundle_ubsan_rt = false;
         step.link_gc_sections = true;
         step.link_function_sections = true;
         step.link_data_sections = true;
@@ -101,7 +109,8 @@ fn strip_step(step: *std.Build.Step.Compile) void {
 }
 
 fn _strip(root_module: *std.Build.Module) void {
-    if (root_module.optimize != .Debug and root_module.optimize != .ReleaseSafe) {
+    const optimize = root_module.optimize.?;
+    if (optimize != .debug and optimize != .safe) {
         root_module.strip = true;
         root_module.omit_frame_pointer = true;
         root_module.unwind_tables = .none;

@@ -134,7 +134,7 @@ fn sortDir(next_sel: u64) void {
 // - config.show_hidden changes
 // - files in this dir have been added or removed
 pub fn loadDir(next_sel: u64) void {
-    main.event_delay_timer.reset();
+    main.event_delay_start = .now(main.io, .awake);
     var next_alloc = std.heap.ArenaAllocator.init(main.allocator);
     var next_items: std.ArrayListUnmanaged(?*model.Entry) = .empty;
     var next_refs: std.ArrayListUnmanaged(DirRef) = .empty;
@@ -199,7 +199,7 @@ pub fn initRoot() void {
         dir_parent = model.root;
         dir_parents.append(main.allocator, .{ .ptr = &dir_parent.entry }) catch unreachable;
     }
-    dir_path = main.allocator.dupeZ(u8, dir_parent.entry.name()) catch unreachable;
+    dir_path = main.allocator.dupeSentinel(u8, dir_parent.entry.name(), 0) catch unreachable;
     loadDir(0);
 }
 
@@ -232,7 +232,7 @@ fn enterParent() void {
         dir_parent = bin_reader.get(p.ref, main.allocator).dir() orelse unreachable;
     } else dir_parent = p.ptr.?.dir() orelse unreachable;
 
-    const newpath = main.allocator.dupeZ(u8, std.fs.path.dirname(dir_path) orelse unreachable) catch unreachable;
+    const newpath = main.allocator.dupeSentinel(u8, std.fs.path.dirname(dir_path) orelse unreachable, 0) catch unreachable;
     main.allocator.free(dir_path);
     dir_path = newpath;
 }

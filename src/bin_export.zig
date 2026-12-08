@@ -12,7 +12,7 @@ const fastmem = @import("fastmem.zig");
 const Mutex = @import("mutex.zig").AdaptiveMutex;
 
 pub const global = struct {
-    var fd: std.fs.File = undefined;
+    var fd: std.Io.File = undefined;
     var index: std.ArrayListUnmanaged(u8) = .empty;
     var file_off: u64 = 0;
     var lock: Mutex = .{};
@@ -51,7 +51,7 @@ pub const ItemKey = enum(u5) {
 
 // Pessimistic upper bound on the encoded size of an item, excluding the name field.
 // 2 bytes for map start/end, 11 per field (2 for the key, 9 for a full u64).
-const MAX_ITEM_LEN = 2 + 11 * @typeInfo(ItemKey).@"enum".fields.len;
+const MAX_ITEM_LEN = 2 + 11 * @typeInfo(ItemKey).@"enum".field_names.len;
 
 pub const CborMajor = enum(u3) { pos, neg, bytes, text, array, map, tag, simple };
 
@@ -144,13 +144,13 @@ pub const Thread = struct {
             if (global.file_off >= (1 << 40)) ui.die("Export data file has grown too large, please report a bug.\n", .{});
             global.index.items[4..][t.block_num * 8 ..][0..8].* = bigu64((global.file_off << 24) + block.items.len);
             global.file_off += block.items.len;
-            global.fd.writeAll(block.items) catch |e|
+            global.fd.writeStreamingAll(main.io, block.items) catch |e|
                 ui.die("Error writing to file: {s}.\n", .{ui.errorString(e)});
         }
 
         t.off = 0;
         t.block_num = @intCast((global.index.items.len - 4) / 8);
-        global.index.appendSlice(main.allocator, &[1]u8{0} ** 8) catch unreachable;
+        global.index.appendSlice(main.allocator, &@as([8]u8, @splat(0))) catch unreachable;
         if (global.index.items.len + 12 >= (1 << 28)) ui.die("Too many data blocks, please report a bug.\n", .{});
 
         const newsize = blockSize(t.block_num);
@@ -448,21 +448,21 @@ pub fn done(threads: []sink.Thread) void {
         main.allocator.free(t.sink.bin.buf);
     }
 
-    while (std.mem.endsWith(u8, global.index.items, &[1]u8{0} ** 8))
+    while (std.mem.endsWith(u8, global.index.items, &@as([8]u8, @splat(0))))
         global.index.shrinkRetainingCapacity(global.index.items.len - 8);
     global.index.appendSlice(main.allocator, &bigu64(global.root_itemref)) catch unreachable;
     global.index.appendSlice(main.allocator, &blockHeader(1, @intCast(global.index.items.len + 4))) catch unreachable;
     global.index.items[0..4].* = blockHeader(1, @intCast(global.index.items.len));
-    global.fd.writeAll(global.index.items) catch |e|
+    global.fd.writeStreamingAll(main.io, global.index.items) catch |e|
         ui.die("Error writing to file: {s}.\n", .{ui.errorString(e)});
     global.index.clearAndFree(main.allocator);
 
-    global.fd.close();
+    global.fd.close(main.io);
 }
 
-pub fn setupOutput(fd: std.fs.File) void {
+pub fn setupOutput(fd: std.Io.File) void {
     global.fd = fd;
-    fd.writeAll(SIGNATURE) catch |e|
+    fd.writeStreamingAll(main.io, SIGNATURE) catch |e|
         ui.die("Error writing to file: {s}.\n", .{ui.errorString(e)});
     global.file_off = 8;
 

@@ -149,7 +149,7 @@ const Node = struct {
 
     const Size = packed struct(usize) {
         resizing: bool,
-        _: std.meta.Int(.unsigned, @bitSizeOf(usize) - 1) = 0,
+        _: @Int(.unsigned, @bitSizeOf(usize) - 1) = 0,
 
         fn fromInt(n: usize) Size {
             assert(n >= @sizeOf(Node));

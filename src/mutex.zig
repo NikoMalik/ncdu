@@ -33,10 +33,22 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const Futex = std.Thread.Futex;
+const linux = std.os.linux;
 const assert = @import("fastmem.zig").assert;
 
-pub const AdaptiveMutex = if (builtin.os.tag != .linux) std.Thread.Mutex else Mutex;
+pub const AdaptiveMutex = if (builtin.os.tag != .linux) IoMutex else Mutex;
+
+const IoMutex = struct {
+    m: std.Io.Mutex = .init,
+
+    pub fn lock(self: *IoMutex) void {
+        self.m.lockUncancelable(@import("main.zig").io);
+    }
+
+    pub fn unlock(self: *IoMutex) void {
+        self.m.unlock(@import("main.zig").io);
+    }
+};
 
 /// Mutex with adaptive spinning and x86_64 bitset optimization
 pub const Mutex = struct {
@@ -56,7 +68,7 @@ pub const Mutex = struct {
     const CONTENDED = contended;
 
     inline fn wake(self: *Mutex) void {
-        std.Thread.Futex.wake(&self.state, 1);
+        _ = linux.futex_3arg(&self.state.raw, .{ .cmd = .WAKE, .private = true }, 1);
     }
 
     /// Try to acquire the lock without blocking
@@ -118,7 +130,7 @@ pub const Mutex = struct {
         }
     }
     inline fn wait(self: *Mutex, expect: u32) void {
-        std.Thread.Futex.wait(&self.state, expect);
+        _ = linux.futex_4arg(&self.state.raw, .{ .cmd = .WAIT, .private = true }, expect, null);
     }
 };
 
@@ -170,6 +182,10 @@ test "Mutex: concurrent access" {
     try std.testing.expectEqual(counter.value, @as(i32, num_threads * increments_per_thread));
 }
 
+fn nowNs() i96 {
+    return std.Io.Timestamp.now(std.testing.io, .awake).toNanoseconds();
+}
+
 test "Mutex: benchmark" {
     std.debug.print("\n", .{});
 
@@ -179,13 +195,13 @@ test "Mutex: benchmark" {
         const ops_per_thread = 10000;
 
         var custom_mutex: Mutex = .{};
-        var std_mutex: std.Thread.Mutex = .{};
+        var std_mutex: std.Io.Mutex = .init;
         var custom_counter: i64 = 0;
         var std_counter: i64 = 0;
 
         // Custom mutex benchmark
         var threads: [num_threads]std.Thread = undefined;
-        const start_custom = std.time.nanoTimestamp();
+        const start_custom = nowNs();
         for (&threads) |*t| {
             t.* = try std.Thread.spawn(.{}, struct {
                 fn run(m: *Mutex, c: *i64) void {
@@ -198,23 +214,23 @@ test "Mutex: benchmark" {
             }.run, .{ &custom_mutex, &custom_counter });
         }
         for (threads) |t| t.join();
-        const custom_ns = std.time.nanoTimestamp() - start_custom;
+        const custom_ns = nowNs() - start_custom;
 
         // Std mutex benchmark
-        const start_std = std.time.nanoTimestamp();
+        const start_std = nowNs();
         for (&threads) |*t| {
             t.* = try std.Thread.spawn(.{}, struct {
-                fn run(m: *std.Thread.Mutex, c: *i64) void {
+                fn run(m: *std.Io.Mutex, c: *i64) void {
                     for (0..ops_per_thread) |_| {
-                        m.lock();
+                        m.lockUncancelable(std.testing.io);
                         c.* += 1;
-                        m.unlock();
+                        m.unlock(std.testing.io);
                     }
                 }
             }.run, .{ &std_mutex, &std_counter });
         }
         for (threads) |t| t.join();
-        const std_ns = std.time.nanoTimestamp() - start_std;
+        const std_ns = nowNs() - start_std;
 
         std.debug.print("High contention ({} threads, {} ops):\n", .{ num_threads, num_threads * ops_per_thread });
         std.debug.print("  Custom: {} ns ({d:.0} ns/op)\n", .{ custom_ns, @as(f64, @floatFromInt(custom_ns)) / @as(f64, num_threads * ops_per_thread) });
@@ -227,12 +243,12 @@ test "Mutex: benchmark" {
         const ops_per_thread = 100000;
 
         var custom_mutex: Mutex = .{};
-        var std_mutex: std.Thread.Mutex = .{};
+        var std_mutex: std.Io.Mutex = .init;
         var custom_counter: i64 = 0;
         var std_counter: i64 = 0;
 
         var threads: [num_threads]std.Thread = undefined;
-        const start_custom = std.time.nanoTimestamp();
+        const start_custom = nowNs();
         for (&threads) |*t| {
             t.* = try std.Thread.spawn(.{}, struct {
                 fn run(m: *Mutex, c: *i64) void {
@@ -245,22 +261,22 @@ test "Mutex: benchmark" {
             }.run, .{ &custom_mutex, &custom_counter });
         }
         for (threads) |t| t.join();
-        const custom_ns = std.time.nanoTimestamp() - start_custom;
+        const custom_ns = nowNs() - start_custom;
 
-        const start_std = std.time.nanoTimestamp();
+        const start_std = nowNs();
         for (&threads) |*t| {
             t.* = try std.Thread.spawn(.{}, struct {
-                fn run(m: *std.Thread.Mutex, c: *i64) void {
+                fn run(m: *std.Io.Mutex, c: *i64) void {
                     for (0..ops_per_thread) |_| {
-                        m.lock();
+                        m.lockUncancelable(std.testing.io);
                         c.* += 1;
-                        m.unlock();
+                        m.unlock(std.testing.io);
                     }
                 }
             }.run, .{ &std_mutex, &std_counter });
         }
         for (threads) |t| t.join();
-        const std_ns = std.time.nanoTimestamp() - start_std;
+        const std_ns = nowNs() - start_std;
 
         std.debug.print("Middle contention ({} threads, {} ops):\n", .{ num_threads, num_threads * ops_per_thread });
         std.debug.print("  Custom: {} ns ({d:.0} ns/op)\n", .{ custom_ns, @as(f64, @floatFromInt(custom_ns)) / @as(f64, num_threads * ops_per_thread) });
@@ -273,12 +289,12 @@ test "Mutex: benchmark" {
         const ops_per_thread = 50000;
 
         var custom_mutex: Mutex = .{};
-        var std_mutex: std.Thread.Mutex = .{};
+        var std_mutex: std.Io.Mutex = .init;
         var custom_counter: i64 = 0;
         var std_counter: i64 = 0;
 
         var threads: [num_threads]std.Thread = undefined;
-        const start_custom = std.time.nanoTimestamp();
+        const start_custom = nowNs();
         for (&threads) |*t| {
             t.* = try std.Thread.spawn(.{}, struct {
                 fn run(m: *Mutex, c: *i64) void {
@@ -291,22 +307,22 @@ test "Mutex: benchmark" {
             }.run, .{ &custom_mutex, &custom_counter });
         }
         for (threads) |t| t.join();
-        const custom_ns = std.time.nanoTimestamp() - start_custom;
+        const custom_ns = nowNs() - start_custom;
 
-        const start_std = std.time.nanoTimestamp();
+        const start_std = nowNs();
         for (&threads) |*t| {
             t.* = try std.Thread.spawn(.{}, struct {
-                fn run(m: *std.Thread.Mutex, c: *i64) void {
+                fn run(m: *std.Io.Mutex, c: *i64) void {
                     for (0..ops_per_thread) |_| {
-                        m.lock();
+                        m.lockUncancelable(std.testing.io);
                         c.* += 1;
-                        m.unlock();
+                        m.unlock(std.testing.io);
                     }
                 }
             }.run, .{ &std_mutex, &std_counter });
         }
         for (threads) |t| t.join();
-        const std_ns = std.time.nanoTimestamp() - start_std;
+        const std_ns = nowNs() - start_std;
 
         std.debug.print("Low contention ({} threads, {} ops):\n", .{ num_threads, num_threads * ops_per_thread });
         std.debug.print("  Custom: {} ns ({d:.0} ns/op)\n", .{ custom_ns, @as(f64, @floatFromInt(custom_ns)) / @as(f64, num_threads * ops_per_thread) });
@@ -318,24 +334,24 @@ test "Mutex: benchmark" {
         const ops = 100000;
 
         var custom_mutex: Mutex = .{};
-        var std_mutex: std.Thread.Mutex = .{};
+        var std_mutex: std.Io.Mutex = .init;
         var counter: i64 = 0;
 
-        const start_custom = std.time.nanoTimestamp();
+        const start_custom = nowNs();
         for (0..ops) |_| {
             custom_mutex.lock();
             counter += 1;
             custom_mutex.unlock();
         }
-        const custom_ns = std.time.nanoTimestamp() - start_custom;
+        const custom_ns = nowNs() - start_custom;
 
-        const start_std = std.time.nanoTimestamp();
+        const start_std = nowNs();
         for (0..ops) |_| {
-            std_mutex.lock();
+            std_mutex.lockUncancelable(std.testing.io);
             counter += 1;
-            std_mutex.unlock();
+            std_mutex.unlock(std.testing.io);
         }
-        const std_ns = std.time.nanoTimestamp() - start_std;
+        const std_ns = nowNs() - start_std;
 
         std.debug.print("Uncontended (single thread, {} ops):\n", .{ops});
         std.debug.print("  Custom: {} ns ({d:.0} ns/op)\n", .{ custom_ns, @as(f64, @floatFromInt(custom_ns)) / @as(f64, ops) });
@@ -352,7 +368,7 @@ test "Mutex: multiple waiters" {
             self.mutex.lock();
             defer self.mutex.unlock();
             self.value += 1;
-            std.Thread.sleep(1_000_000); // 1ms
+            std.testing.io.sleep(.fromNanoseconds(1_000_000), .awake) catch {}; // 1ms
         }
     };
 

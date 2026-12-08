@@ -20,17 +20,17 @@ pub fn no_padding(comptime T: type) bool {
             switch (info.layout) {
                 .auto => return false,
                 .@"extern" => {
-                    for (info.fields) |field| {
-                        if (!no_padding(field.type)) return false;
+                    for (info.field_types) |field_type| {
+                        if (!no_padding(field_type)) return false;
                     }
-                    for (info.fields) |field| {
-                        if (field.type == u128) {
-                            const offset = @offsetOf(T, field.name);
+                    for (info.field_names, info.field_types) |field_name, field_type| {
+                        if (field_type == u128) {
+                            const offset = @offsetOf(T, field_name);
                             if (offset % @sizeOf(u128) != 0) return false;
-                            if (@hasField(T, field.name ++ "_padding")) {
+                            if (@hasField(T, field_name ++ "_padding")) {
                                 if (offset % @sizeOf(u256) != 0) return false;
                                 if (offset + @sizeOf(u128) !=
-                                    @offsetOf(T, field.name ++ "_padding"))
+                                    @offsetOf(T, field_name ++ "_padding"))
                                 {
                                     return false;
                                 }
@@ -38,10 +38,10 @@ pub fn no_padding(comptime T: type) bool {
                         }
                     }
                     var offset = 0;
-                    for (info.fields) |field| {
-                        const field_offset = @offsetOf(T, field.name);
+                    for (info.field_names, info.field_types) |field_name, field_type| {
+                        const field_offset = @offsetOf(T, field_name);
                         if (offset != field_offset) return false;
-                        offset += @sizeOf(field.type);
+                        offset += @sizeOf(field_type);
                     }
                     return offset == @sizeOf(T);
                 },
@@ -52,7 +52,7 @@ pub fn no_padding(comptime T: type) bool {
             return no_padding(info.tag_type);
         },
         .pointer => |info| {
-            if (info.size == .slice and info.child == u8 and info.is_const) {
+            if (info.size == .slice and info.child == u8 and info.attrs.@"const") {
                 return true;
             }
             return false;
@@ -69,12 +69,12 @@ pub inline fn hash_inline(value: anytype, seed: usize) u64 {
             (@typeInfo(@TypeOf(value)) == .pointer and
                 @typeInfo(@TypeOf(value)).pointer.size == .slice and
                 @typeInfo(@TypeOf(value)).pointer.child == u8 and
-                @typeInfo(@TypeOf(value)).pointer.is_const));
+                @typeInfo(@TypeOf(value)).pointer.attrs.@"const"));
     }
 
     return low_level_hash(@intCast(seed), switch (@typeInfo(@TypeOf(value))) {
         .@"struct", .int => std.mem.asBytes(&value),
-        .pointer => |info| if (info.size == .slice and info.child == u8 and info.is_const)
+        .pointer => |info| if (info.size == .slice and info.child == u8 and info.attrs.@"const")
             value
         else
             @compileError("unsupported hashing for " ++ @typeName(@TypeOf(value))),
@@ -99,9 +99,7 @@ inline fn mul128(lhs: u64, rhs: u64) u64 {
 }
 
 pub inline fn rotateLeft(x: u64, shift: u64) u64 {
-    return struct {
-        extern fn @"llvm.fshl.i64"(a: u64, b: u64, c: u64) u64;
-    }.@"llvm.fshl.i64"(x, x, shift);
+    return std.math.rotl(u64, x, shift);
 }
 
 inline fn low_level_hash(seed: u64, input: anytype) u64 {

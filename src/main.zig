@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Yorhel <projects@yorhel.nl>
 // SPDX-License-Identifier: MIT
 
-pub const program_version = "3.0";
+pub const program_version = "3.1";
 
 const std = @import("std");
 const model = @import("model.zig");
@@ -119,8 +119,11 @@ pub const config = struct {
 
 pub var state: enum { scan, browse, refresh, shell, delete } = .scan;
 
-const stdin = if (@hasDecl(std.io, "getStdIn")) std.io.getStdIn() else std.fs.File.stdin();
-const stdout = if (@hasDecl(std.io, "getStdOut")) std.io.getStdOut() else std.fs.File.stdout();
+pub var io: std.Io = undefined;
+pub var environ: std.process.Environ = undefined;
+
+const stdin = std.Io.File.stdin();
+const stdout = std.Io.File.stdout();
 
 // Simple generic argument parser, supports getopt_long() style arguments.
 const Args = struct {
@@ -257,7 +260,7 @@ fn argConfig(args: *Args, opt: Args.Option, infile: bool) !void {
         const num = strconv.parse_int(u14, val) catch try args.die("Invalid number for --export-block-size: {s}.\n", .{val});
         if (num < 4 or num > 16000) try args.die("Invalid number for --export-block-size: {s}.\n", .{val});
         config.export_block_size = @as(usize, num) * 1024;
-    } else if (opt.is("--confirm-quit")) config.confirm_quit = true else if (opt.is("--no-confirm-quit")) config.confirm_quit = false else if (opt.is("--confirm-delete")) config.confirm_delete = true else if (opt.is("--no-confirm-delete")) config.confirm_delete = false else if (opt.is("--delete-command")) config.delete_command = allocator.dupeZ(u8, try args.arg()) catch unreachable else if (opt.is("--color")) {
+    } else if (opt.is("--confirm-quit")) config.confirm_quit = true else if (opt.is("--no-confirm-quit")) config.confirm_quit = false else if (opt.is("--confirm-delete")) config.confirm_delete = true else if (opt.is("--no-confirm-delete")) config.confirm_delete = false else if (opt.is("--delete-command")) config.delete_command = allocator.dupeSentinel(u8, try args.arg(), 0) catch unreachable else if (opt.is("--color")) {
         const val = try args.arg();
         if (std.mem.eql(u8, val, "off")) config.ui_color = .off else if (std.mem.eql(u8, val, "dark")) config.ui_color = .dark else if (std.mem.eql(u8, val, "dark-bg")) config.ui_color = .darkbg else try args.die("Unknown --color option: {s}.\n", .{val});
     } else if (opt.is("-t") or opt.is("--threads")) {
@@ -267,12 +270,12 @@ fn argConfig(args: *Args, opt: Args.Option, infile: bool) !void {
 }
 
 fn tryReadArgsFile(path: [:0]const u8) void {
-    var f = std.fs.cwd().openFileZ(path, .{}) catch |e| switch (e) {
+    var f = std.Io.Dir.cwd().openFile(io, path, .{}) catch |e| switch (e) {
         error.FileNotFound => return,
         error.NotDir => return,
         else => ui.die("Error opening {s}: {s}\nRun with --ignore-config to skip reading config files.\n", .{ path, ui.errorString(e) }),
     };
-    defer f.close();
+    defer f.close(io);
 
     var line_buf: [4096]u8 = undefined;
     var line_rd = util.LineReader.init(f, &line_buf);
@@ -292,11 +295,11 @@ fn tryReadArgsFile(path: [:0]const u8) void {
         }
         if (line.len == 0 or line[0] == '#') continue;
         if (std.mem.indexOfAny(u8, line, " \t=")) |i| {
-            arglist[argc] = allocator.dupeZ(u8, line[0..i]) catch unreachable;
+            arglist[argc] = allocator.dupeSentinel(u8, line[0..i], 0) catch unreachable;
             argc += 1;
-            line = std.mem.trimLeft(u8, line[i + 1 ..], &std.ascii.whitespace);
+            line = std.mem.trimStart(u8, line[i + 1 ..], &std.ascii.whitespace);
         }
-        arglist[argc] = allocator.dupeZ(u8, line) catch unreachable;
+        arglist[argc] = allocator.dupeSentinel(u8, line, 0) catch unreachable;
         argc += 1;
 
         var args = Args.init(arglist[0..argc]);
@@ -313,12 +316,12 @@ fn tryReadArgsFile(path: [:0]const u8) void {
 }
 
 fn version() noreturn {
-    stdout.writeAll("ncdu " ++ program_version ++ "\n") catch {};
+    stdout.writeStreamingAll(io, "ncdu " ++ program_version ++ "\n") catch {};
     std.process.exit(0);
 }
 
 fn help() noreturn {
-    stdout.writeAll(
+    stdout.writeStreamingAll(io,
         \\ncdu <options> <directory>
         \\
         \\Mode selection:
@@ -376,8 +379,8 @@ fn help() noreturn {
 }
 
 fn readExcludeFile(path: [:0]const u8) !void {
-    const f = try std.fs.cwd().openFileZ(path, .{});
-    defer f.close();
+    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
 
     var line_buf: [4096]u8 = undefined;
     var line_rd = util.LineReader.init(f, &line_buf);
@@ -389,21 +392,24 @@ fn readExcludeFile(path: [:0]const u8) !void {
 
 fn readImport(path: [:0]const u8) !void {
     const fd =
-        if (std.mem.eql(u8, "-", path)) stdin else try std.fs.cwd().openFileZ(path, .{});
-    errdefer fd.close();
+        if (std.mem.eql(u8, "-", path)) stdin else try std.Io.Dir.cwd().openFile(io, path, .{});
+    errdefer fd.close(io);
 
     var buf: [8]u8 = undefined;
-    if (8 != try fd.readAll(&buf)) return error.EndOfStream;
+    var rd = fd.readerStreaming(io, &.{});
+    try rd.interface.readSliceAll(&buf);
     if (std.mem.eql(u8, &buf, bin_export.SIGNATURE)) {
         try bin_reader.open(fd);
         config.binreader = true;
     } else {
         json_import.import(fd, &buf);
-        fd.close();
+        fd.close(io);
     }
 }
 
-pub fn main() void {
+pub fn main(init: std.process.Init) void {
+    io = init.io;
+    environ = init.minimal.environ;
     ui.main_thread = std.Thread.getCurrentId();
 
     // Grab thousands_sep from the current C locale.
@@ -417,7 +423,7 @@ pub fn main() void {
     }
 
     const loadConf = blk: {
-        var args = std.process.ArgIteratorPosix.init();
+        var args = init.minimal.args.iterate();
         while (args.next()) |a|
             if (std.mem.eql(u8, a, "--ignore-config"))
                 break :blk false;
@@ -427,11 +433,11 @@ pub fn main() void {
     if (loadConf) {
         tryReadArgsFile("/etc/ncdu.conf");
 
-        if (std.posix.getenvZ("XDG_CONFIG_HOME")) |p| {
+        if (environ.getPosix("XDG_CONFIG_HOME")) |p| {
             const path = std.fs.path.joinZ(allocator, &.{ p, "ncdu", "config" }) catch unreachable;
             defer allocator.free(path);
             tryReadArgsFile(path);
-        } else if (std.posix.getenvZ("HOME")) |p| {
+        } else if (environ.getPosix("HOME")) |p| {
             const path = std.fs.path.joinZ(allocator, &.{ p, ".config", "ncdu", "config" }) catch unreachable;
             defer allocator.free(path);
             tryReadArgsFile(path);
@@ -444,18 +450,17 @@ pub fn main() void {
     var export_bin: ?[:0]const u8 = null;
     var quit_after_scan = false;
     {
-        const arglist = std.process.argsAlloc(allocator) catch unreachable;
-        defer std.process.argsFree(allocator, arglist);
+        const arglist = init.minimal.args.toSlice(init.arena.allocator()) catch unreachable;
         var args = Args.init(arglist);
         _ = args.next() catch unreachable; // program name
         while (args.next() catch unreachable) |opt| {
             if (!opt.opt) {
                 // XXX: ncdu 1.x doesn't error, it just silently ignores all but the last argument.
                 if (scan_dir != null) ui.die("Multiple directories given, see ncdu -h for help.\n", .{});
-                scan_dir = allocator.dupeZ(u8, opt.val) catch unreachable;
+                scan_dir = allocator.dupeSentinel(u8, opt.val, 0) catch unreachable;
                 continue;
             }
-            if (opt.is("-h") or opt.is("-?") or opt.is("--help")) help() else if (opt.is("-v") or opt.is("-V") or opt.is("--version")) version() else if (opt.is("-o") and (export_json != null or export_bin != null)) ui.die("The -o flag can only be given once.\n", .{}) else if (opt.is("-o")) export_json = allocator.dupeZ(u8, args.arg() catch unreachable) catch unreachable else if (opt.is("-O") and (export_json != null or export_bin != null)) ui.die("The -O flag can only be given once.\n", .{}) else if (opt.is("-O")) export_bin = allocator.dupeZ(u8, args.arg() catch unreachable) catch unreachable else if (opt.is("-f") and import_file != null) ui.die("The -f flag can only be given once.\n", .{}) else if (opt.is("-f")) import_file = allocator.dupeZ(u8, args.arg() catch unreachable) catch unreachable else if (opt.is("--ignore-config")) {} else if (opt.is("--quit-after-scan")) quit_after_scan = true // undocumented feature to help with benchmarking scan/import
+            if (opt.is("-h") or opt.is("-?") or opt.is("--help")) help() else if (opt.is("-v") or opt.is("-V") or opt.is("--version")) version() else if (opt.is("-o") and (export_json != null or export_bin != null)) ui.die("The -o flag can only be given once.\n", .{}) else if (opt.is("-o")) export_json = allocator.dupeSentinel(u8, args.arg() catch unreachable, 0) catch unreachable else if (opt.is("-O") and (export_json != null or export_bin != null)) ui.die("The -O flag can only be given once.\n", .{}) else if (opt.is("-O")) export_bin = allocator.dupeSentinel(u8, args.arg() catch unreachable, 0) catch unreachable else if (opt.is("-f") and import_file != null) ui.die("The -f flag can only be given once.\n", .{}) else if (opt.is("-f")) import_file = allocator.dupeSentinel(u8, args.arg() catch unreachable, 0) catch unreachable else if (opt.is("--ignore-config")) {} else if (opt.is("--quit-after-scan")) quit_after_scan = true // undocumented feature to help with benchmarking scan/import
             else if (argConfig(&args, opt, false)) |_| {} else |_| ui.die("Unrecognized option '{s}'.\n", .{opt.val});
         }
     }
@@ -465,8 +470,8 @@ pub fn main() void {
     if (@import("builtin").os.tag != .linux and config.exclude_kernfs)
         ui.die("The --exclude-kernfs flag is currently only supported on Linux.\n", .{});
 
-    const out_tty = stdout.isTty();
-    const in_tty = stdin.isTty();
+    const out_tty = stdout.isTty(io) catch false;
+    const in_tty = stdin.isTty(io) catch false;
     if (config.scan_ui == null) {
         if (export_json orelse export_bin) |f| {
             if (!out_tty or std.mem.eql(u8, f, "-")) config.scan_ui = .none else config.scan_ui = .line;
@@ -476,17 +481,17 @@ pub fn main() void {
         ui.die("Standard input is not a TTY. Did you mean to import a file using '-f -'?\n", .{});
     config.nc_tty = !in_tty or (if (export_json orelse export_bin) |f| std.mem.eql(u8, f, "-") else false);
 
-    event_delay_timer = std.time.Timer.start() catch unreachable;
+    event_delay_start = .now(io, .awake);
     defer ui.deinit();
 
     if (export_json) |f| {
         const file =
-            if (std.mem.eql(u8, f, "-")) stdout else std.fs.cwd().createFileZ(f, .{}) catch |e| ui.die("Error opening export file: {s}.\n", .{ui.errorString(e)});
+            if (std.mem.eql(u8, f, "-")) stdout else std.Io.Dir.cwd().createFile(io, f, .{}) catch |e| ui.die("Error opening export file: {s}.\n", .{ui.errorString(e)});
         json_export.setupOutput(file);
         sink.global.sink = .json;
     } else if (export_bin) |f| {
         const file =
-            if (std.mem.eql(u8, f, "-")) stdout else std.fs.cwd().createFileZ(f, .{}) catch |e| ui.die("Error opening export file: {s}.\n", .{ui.errorString(e)});
+            if (std.mem.eql(u8, f, "-")) stdout else std.Io.Dir.cwd().createFile(io, f, .{}) catch |e| ui.die("Error opening export file: {s}.\n", .{ui.errorString(e)});
         bin_export.setupOutput(file);
         sink.global.sink = .bin;
     }
@@ -499,7 +504,7 @@ pub fn main() void {
     } else {
         var buf: [std.fs.max_path_bytes + 1]u8 = @splat(0);
         const path =
-            if (std.posix.realpathZ(scan_dir orelse ".", buf[0 .. buf.len - 1])) |p| buf[0..p.len :0] else |_| (scan_dir orelse ".");
+            if (std.Io.Dir.cwd().realPathFile(io, scan_dir orelse ".", buf[0 .. buf.len - 1])) |n| buf[0..n :0] else |_| (scan_dir orelse ".");
         scan.scan(path) catch |e| ui.die("Error opening directory: {s}.\n", .{ui.errorString(e)});
     }
     if (quit_after_scan or export_json != null or export_bin != null) return;
@@ -520,7 +525,7 @@ pub fn main() void {
                 defer full_path.deinit(allocator);
                 mem_sink.global.root.?.fmtPath(allocator, true, &full_path);
                 scan.scan(util.arrayListBufZ(&full_path, allocator)) catch {
-                    sink.global.last_error = allocator.dupeZ(u8, full_path.items) catch unreachable;
+                    sink.global.last_error = allocator.dupeSentinel(u8, full_path.items, 0) catch unreachable;
                     sink.global.state = .err;
                     while (state == .refresh) handleEvent(true, true);
                 };
@@ -528,8 +533,8 @@ pub fn main() void {
                 browser.loadDir(0);
             },
             .shell => {
-                const shell = std.posix.getenvZ("NCDU_SHELL") orelse std.posix.getenvZ("SHELL") orelse "/bin/sh";
-                var env = std.process.getEnvMap(allocator) catch unreachable;
+                const shell = environ.getPosix("NCDU_SHELL") orelse environ.getPosix("SHELL") orelse "/bin/sh";
+                var env = environ.createMap(allocator) catch unreachable;
                 defer env.deinit();
                 ui.runCmd(&.{shell}, browser.dir_path, &env, false);
                 state = .browse;
@@ -546,7 +551,7 @@ pub fn main() void {
     }
 }
 
-pub var event_delay_timer: std.time.Timer = undefined;
+pub var event_delay_start: std.Io.Timestamp = undefined;
 
 // Draw the screen and handle the next input event.
 // In non-blocking mode, screen drawing is rate-limited to keep this function fast.
@@ -558,7 +563,7 @@ pub fn handleEvent(block: bool, force_draw: bool) void {
     // ncurses there, so checking ui.inited first would skip startup forever.
     if (!block and !force_draw and config.scan_ui == .none) return;
 
-    if (block or force_draw or event_delay_timer.read() > config.update_delay) {
+    if (block or force_draw or event_delay_start.untilNow(io, .awake).toNanoseconds() > config.update_delay) {
         if (ui.inited) _ = c.erase();
         switch (state) {
             .scan, .refresh => sink.draw(),
@@ -567,7 +572,7 @@ pub fn handleEvent(block: bool, force_draw: bool) void {
             .shell => unreachable,
         }
         if (ui.inited) _ = c.refresh();
-        event_delay_timer.reset();
+        event_delay_start = .now(io, .awake);
     }
     // Line and disabled scan UIs do not initialize ncurses and have no
     // interactive input to read.

@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Yorhel <projects@yorhel.nl>
 # SPDX-License-Identifier: MIT
 
+3.1 - 2026-12-08
+	- Requires Zig 0.17
+	- Drop support for Zig 0.14 and 0.15
+
 2.9.2 - 2025-10-24
 	- Still requires Zig 0.14 or 0.15
 	- Fix hang on loading config file when compiled with Zig 0.15.2

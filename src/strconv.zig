@@ -70,7 +70,7 @@ pub inline fn format_int(comptime T: type, dst: []u8, v: T) usize {
         return format_uint(T, dst, v);
     }
 
-    const U = std.meta.Int(.unsigned, info.bits);
+    const U = @Int(.unsigned, info.bits);
     var uval: U = @bitCast(v);
     var negative = false;
 
@@ -311,9 +311,25 @@ pub inline fn parse_int(comptime T: type, buf: []const u8) ParseError!T {
     // branchless: if is_neg  (v ^ all1) - all1 == -v in two's complement
     const neg_mask: u64 = 0 -% @as(u64, @intFromBool(is_neg));
     const bits: u64 = (v ^ neg_mask) -% neg_mask;
-    const U = std.meta.Int(.unsigned, info.bits);
+    const U = @Int(.unsigned, info.bits);
     return @bitCast(@as(U, @truncate(bits)));
 }
+
+const Timer = struct {
+    start: std.Io.Timestamp,
+
+    fn init() Timer {
+        return .{ .start = .now(std.testing.io, .awake) };
+    }
+
+    fn reset(t: *Timer) void {
+        t.start = .now(std.testing.io, .awake);
+    }
+
+    fn read(t: *Timer) u64 {
+        return @intCast(t.start.untilNow(std.testing.io, .awake).toNanoseconds());
+    }
+};
 
 test "format_uint" {
     var buf: [BUF_SIZE]u8 = undefined;
@@ -411,7 +427,7 @@ fn benchStd() void {
 }
 
 test "benchmark format_uint" {
-    var timer = try std.time.Timer.start();
+    var timer = Timer.init();
 
     timer.reset();
     benchCustom();
@@ -486,7 +502,7 @@ fn benchRange(name: []const u8, values: []const u64, iters: usize) !void {
         sum_b +%= r.len;
     }
 
-    var timer = try std.time.Timer.start();
+    var timer = Timer.init();
 
     timer.reset();
     {
@@ -536,7 +552,7 @@ fn benchRangeSigned(name: []const u8, values: []const i64, iters: usize) !void {
         sum_b +%= r.len;
     }
 
-    var timer = try std.time.Timer.start();
+    var timer = Timer.init();
 
     timer.reset();
     {
@@ -769,7 +785,7 @@ fn benchParse(
         }
     }
 
-    var timer = try std.time.Timer.start();
+    var timer = Timer.init();
 
     timer.reset();
     {

@@ -27,7 +27,9 @@ pub fn quit() noreturn {
     std.process.exit(0);
 }
 
-const sleep = if (@hasDecl(std.time, "sleep")) std.time.sleep else std.Thread.sleep;
+fn sleep(ns: i96) void {
+    main.io.sleep(.fromNanoseconds(ns), .awake) catch {};
+}
 
 // Should be called when malloc fails. Will show a message to the user, wait
 // for a second and return to give it another try.
@@ -114,7 +116,7 @@ pub fn toUtf8(in: [:0]const u8) [:0]const u8 {
                 } else |_| {}
             }
         } else |_| {}
-        to_utf8_buf.writer(main.allocator).print("\\x{X:0>2}", .{in[i]}) catch unreachable;
+        to_utf8_buf.print(main.allocator, "\\x{X:0>2}", .{in[i]}) catch unreachable;
         i += 1;
     }
     return util.arrayListBufZ(&to_utf8_buf, main.allocator);
@@ -281,21 +283,13 @@ const styles = [_]StyleDef{
 };
 
 pub const Style = lbl: {
-    var fields: [styles.len]std.builtin.Type.EnumField = undefined;
-    for (&fields, styles, 0..) |*field, s, i| {
-        field.* = .{
-            .name = s.name,
-            .value = i,
-        };
+    var names: [styles.len][]const u8 = undefined;
+    var values: [styles.len]u8 = undefined;
+    for (&names, &values, styles, 0..) |*n, *v, s, i| {
+        n.* = s.name;
+        v.* = i;
     }
-    break :lbl @Type(.{
-        .@"enum" = .{
-            .tag_type = u8,
-            .fields = &fields,
-            .decls = &[_]std.builtin.Type.Declaration{},
-            .is_exhaustive = true,
-        }
-    });
+    break :lbl @Enum(u8, .exhaustive, &names, &values);
 };
 
 const ui = @This();
@@ -654,16 +648,12 @@ pub fn getch(block: bool) i32 {
 }
 
 fn waitInput() void {
-    if (@hasDecl(std.io, "getStdIn")) {
-        std.io.getStdIn().reader().skipUntilDelimiterOrEof('\n') catch unreachable;
-    } else {
-        var buf: [512]u8 = undefined;
-        var rd = std.fs.File.stdin().reader(&buf);
-        _ = rd.interface.discardDelimiterExclusive('\n') catch unreachable;
-    }
+    var buf: [512]u8 = undefined;
+    var rd = std.Io.File.stdin().readerStreaming(main.io, &buf);
+    _ = rd.interface.discardDelimiterExclusive('\n') catch unreachable;
 }
 
-pub fn runCmd(cmd: []const []const u8, cwd: ?[]const u8, env: *std.process.EnvMap, reporterr: bool) void {
+pub fn runCmd(cmd: []const []const u8, cwd: ?[]const u8, env: *std.process.Environ.Map, reporterr: bool) void {
     deinit();
     defer init();
 
@@ -677,24 +667,31 @@ pub fn runCmd(cmd: []const []const u8, cwd: ?[]const u8, env: *std.process.EnvMa
     else
         env.put("NCDU_LEVEL", "1") catch unreachable;
 
-    var child = std.process.Child.init(cmd, main.allocator);
-    child.cwd = cwd;
-    child.env_map = env;
-
-    const term = child.spawnAndWait() catch |e| blk: {
+    const term = blk: {
+        var child = std.process.spawn(main.io, .{
+            .argv = cmd,
+            .cwd = if (cwd) |p| .{ .path = p } else .inherit,
+            .environ_map = env,
+        }) catch |e| break :blk e;
+        break :blk child.wait(main.io);
+    } catch |e| blk: {
         std.debug.print("Error running command: {s}\n\nPress enter to continue.\n", .{ ui.errorString(e) });
         waitInput();
-        break :blk std.process.Child.Term{ .Exited = 0 };
+        break :blk std.process.Child.Term{ .exited = 0 };
     };
 
     const n = switch (term) {
-        .Exited  => "error",
-        .Signal  => "signal",
-        .Stopped => "stopped",
-        .Unknown => "unknown",
+        .exited  => "error",
+        .signal  => "signal",
+        .stopped => "stopped",
+        .unknown => "unknown",
     };
-    const v = switch (term) { inline else => |v| v };
-    if (term != .Exited or (reporterr and v != 0)) {
+    const v: u32 = switch (term) {
+        .exited => |x| x,
+        .signal, .stopped => |x| @intFromEnum(x),
+        .unknown => |x| x,
+    };
+    if (term != .exited or (reporterr and v != 0)) {
         std.debug.print("\nCommand returned with {s} code {}.\nPress enter to continue.\n", .{ n, v });
         waitInput();
     }

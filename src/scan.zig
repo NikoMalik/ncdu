@@ -12,9 +12,9 @@ const c = @import("c.zig").c;
 const fastmem = @import("fastmem.zig");
 
 // This function only works on Linux
-fn isKernfs(dir: std.fs.Dir) bool {
+fn isKernfs(dir: std.Io.Dir) bool {
     var buf: c.struct_statfs = undefined;
-    if (c.fstatfs(dir.fd, &buf) != 0) return false; // silently ignoring errors isn't too nice.
+    if (c.fstatfs(dir.handle, &buf) != 0) return false; // silently ignoring errors isn't too nice.
     const iskern = switch (util.castTruncate(u32, buf.f_type)) {
         // These numbers are documented in the Linux 'statfs(2)' man page, so I assume they're stable.
         0x42494e4d, // BINFMTFS_MAGIC
@@ -43,10 +43,9 @@ fn truncate(comptime T: type, comptime field: anytype, x: anytype) std.meta.fiel
     return util.castTruncate(std.meta.fieldInfo(T, field).type, x);
 }
 
-pub fn statAt(parent: std.fs.Dir, name: [:0]const u8, follow: bool, symlink: ?*bool) !sink.Stat {
-    // std.posix.fstatatZ() in Zig 0.14 is not suitable due to https://github.com/ziglang/zig/issues/23463
-    var stat: std.c.Stat = undefined;
-    if (std.c.fstatat(parent.fd, name, &stat, if (follow) 0 else std.c.AT.SYMLINK_NOFOLLOW) != 0) {
+pub fn statAt(parent: std.Io.Dir, name: [:0]const u8, follow: bool, symlink: ?*bool) !sink.Stat {
+    var stat: c.struct_stat = undefined;
+    if (c.fstatat(parent.handle, name, &stat, if (follow) 0 else c.AT_SYMLINK_NOFOLLOW) != 0) {
         return switch (std.c._errno().*) {
             @intFromEnum(std.c.E.NOENT) => error.FileNotFound,
             @intFromEnum(std.c.E.NAMETOOLONG) => error.NameTooLong,
@@ -55,14 +54,15 @@ pub fn statAt(parent: std.fs.Dir, name: [:0]const u8, follow: bool, symlink: ?*b
             else => error.Unexpected,
         };
     }
-    if (symlink) |s| s.* = std.c.S.ISLNK(stat.mode);
+    const mode: u32 = @intCast(stat.st_mode);
+    if (symlink) |s| s.* = std.posix.S.ISLNK(mode);
     return sink.Stat{
-        .etype = if (std.c.S.ISDIR(stat.mode)) .dir else if (stat.nlink > 1) .link else if (!std.c.S.ISREG(stat.mode)) .nonreg else .reg,
-        .blocks = clamp(sink.Stat, .blocks, stat.blocks),
-        .size = clamp(sink.Stat, .size, stat.size),
-        .dev = truncate(sink.Stat, .dev, stat.dev),
-        .ino = truncate(sink.Stat, .ino, stat.ino),
-        .nlink = clamp(sink.Stat, .nlink, stat.nlink),
+        .etype = if (std.posix.S.ISDIR(mode)) .dir else if (stat.st_nlink > 1) .link else if (!std.posix.S.ISREG(mode)) .nonreg else .reg,
+        .blocks = clamp(sink.Stat, .blocks, stat.st_blocks),
+        .size = clamp(sink.Stat, .size, stat.st_size),
+        .dev = truncate(sink.Stat, .dev, stat.st_dev),
+        .ino = truncate(sink.Stat, .ino, stat.st_ino),
+        .nlink = clamp(sink.Stat, .nlink, stat.st_nlink),
         .ext = .{
             .pack = .{
                 .hasmtime = true,
@@ -70,20 +70,20 @@ pub fn statAt(parent: std.fs.Dir, name: [:0]const u8, follow: bool, symlink: ?*b
                 .hasgid = true,
                 .hasmode = true,
             },
-            .mtime = clamp(model.Ext, .mtime, stat.mtime().sec),
-            .uid = truncate(model.Ext, .uid, stat.uid),
-            .gid = truncate(model.Ext, .gid, stat.gid),
-            .mode = truncate(model.Ext, .mode, stat.mode),
+            .mtime = clamp(model.Ext, .mtime, if (@hasField(c.struct_stat, "st_mtim")) stat.st_mtim.tv_sec else stat.st_mtimespec.tv_sec),
+            .uid = truncate(model.Ext, .uid, stat.st_uid),
+            .gid = truncate(model.Ext, .gid, stat.st_gid),
+            .mode = truncate(model.Ext, .mode, mode),
         },
     };
 }
 
-fn isCacheDir(dir: std.fs.Dir) bool {
+fn isCacheDir(dir: std.Io.Dir) bool {
     const sig = "Signature: 8a477f597d28d172789f06886806bc55";
-    const f = dir.openFileZ("CACHEDIR.TAG", .{}) catch return false;
-    defer f.close();
+    const f = dir.openFile(main.io, "CACHEDIR.TAG", .{}) catch return false;
+    defer f.close(main.io);
     var buf: [sig.len]u8 = undefined;
-    const len = f.readAll(&buf) catch return false;
+    const len = f.readPositionalAll(main.io, &buf, 0) catch return false;
     return len == sig.len and std.mem.eql(u8, &buf, sig);
 }
 
@@ -98,8 +98,8 @@ const State = struct {
     // impossible for me to predict how that ends up affecting performance.
     queue: [QUEUE_SIZE]*Dir = undefined,
     queue_len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    queue_lock: std.Thread.Mutex = .{},
-    queue_cond: std.Thread.Condition = .{},
+    queue_lock: std.Io.Mutex = .init,
+    queue_cond: std.Io.Condition = .init,
 
     threads: []Thread,
     finished: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -113,28 +113,28 @@ const State = struct {
     fn tryPush(self: *State, d: *Dir) bool {
         if (self.queue_len.load(.acquire) == QUEUE_SIZE) return false;
         {
-            self.queue_lock.lock();
-            defer self.queue_lock.unlock();
+            self.queue_lock.lockUncancelable(main.io);
+            defer self.queue_lock.unlock(main.io);
             if (self.queue_len.load(.monotonic) == QUEUE_SIZE) return false;
             const slot = self.queue_len.fetchAdd(1, .monotonic);
             self.queue[slot] = d;
         }
-        self.queue_cond.signal();
+        self.queue_cond.signal(main.io);
         return true;
     }
 
     // Blocks while the queue is empty, returns null when all threads are blocking.
     fn waitPop(self: *State) ?*Dir {
-        self.queue_lock.lock();
-        defer self.queue_lock.unlock();
+        self.queue_lock.lockUncancelable(main.io);
+        defer self.queue_lock.unlock(main.io);
 
         self.waiting += 1;
         while (self.queue_len.load(.monotonic) == 0) {
             if (self.waiting == self.threads.len) {
-                self.queue_cond.broadcast();
+                self.queue_cond.broadcast(main.io);
                 return null;
             }
-            self.queue_cond.wait(&self.queue_lock);
+            self.queue_cond.waitUncancelable(main.io, &self.queue_lock);
         }
         self.waiting -= 1;
 
@@ -150,8 +150,8 @@ const DirIter = if (@import("builtin").os.tag == .linux) struct {
     index: usize = 0,
     end: usize = 0,
 
-    fn init(fd: std.fs.Dir) @This() {
-        return .{ .fd = fd.fd };
+    fn init(fd: std.Io.Dir) @This() {
+        return .{ .fd = fd.handle };
     }
 
     fn next(self: *@This()) !?[]const u8 {
@@ -159,7 +159,7 @@ const DirIter = if (@import("builtin").os.tag == .linux) struct {
         while (true) {
             if (self.index >= self.end) {
                 const rc = linux.getdents64(self.fd, &self.buf, self.buf.len);
-                switch (linux.E.init(rc)) {
+                switch (linux.errno(rc)) {
                     .SUCCESS => {},
                     .NOENT => return null,
                     else => return error.ReadError,
@@ -176,25 +176,25 @@ const DirIter = if (@import("builtin").os.tag == .linux) struct {
         }
     }
 } else struct {
-    it: std.fs.Dir.Iterator,
+    it: std.Io.Dir.Iterator,
 
-    fn init(fd: std.fs.Dir) @This() {
+    fn init(fd: std.Io.Dir) @This() {
         return .{ .it = fd.iterate() };
     }
 
     fn next(self: *@This()) !?[]const u8 {
-        return if (try self.it.next()) |e| e.name else null;
+        return if (try self.it.next(main.io)) |e| e.name else null;
     }
 };
 
 const Dir = struct {
-    fd: std.fs.Dir,
+    fd: std.Io.Dir,
     dev: u64,
     pat: exclude.Patterns,
     it: DirIter,
     sink: *sink.Dir,
 
-    fn create(fd: std.fs.Dir, dev: u64, pat: exclude.Patterns, s: *sink.Dir) *Dir {
+    fn create(fd: std.Io.Dir, dev: u64, pat: exclude.Patterns, s: *sink.Dir) *Dir {
         const d = main.allocator.create(Dir) catch unreachable;
         d.* = .{
             .fd = fd,
@@ -208,7 +208,7 @@ const Dir = struct {
 
     fn destroy(d: *Dir, t: *Thread) void {
         d.pat.deinit();
-        d.fd.close();
+        d.fd.close(main.io);
         d.sink.unref(t.sink);
         main.allocator.destroy(d);
     }
@@ -272,7 +272,7 @@ const Thread = struct {
             return;
         }
 
-        var edir = dir.fd.openDirZ(name, .{ .no_follow = true, .iterate = true }) catch {
+        var edir = dir.fd.openDir(main.io, name, .{ .follow_symlinks = false, .iterate = true }) catch {
             const s = dir.sink.addDir(t.sink, name, &stat);
             s.setReadError(t.sink);
             s.unref(t.sink);
@@ -280,14 +280,14 @@ const Thread = struct {
         };
 
         if (@import("builtin").os.tag == .linux and main.config.exclude_kernfs and stat.dev != dir.dev and isKernfs(edir)) {
-            edir.close();
+            edir.close(main.io);
             dir.sink.addSpecial(t.sink, name, .kernfs);
             return;
         }
 
         if (main.config.exclude_caches and isCacheDir(edir)) {
             dir.sink.addSpecial(t.sink, name, .pattern);
-            edir.close();
+            edir.close(main.io);
             return;
         }
 
@@ -331,8 +331,8 @@ pub fn scan(path: [:0]const u8) !void {
     defer sink.done();
 
     var symlink: bool = undefined;
-    const stat = try statAt(std.fs.cwd(), path, true, &symlink);
-    const fd = try std.fs.cwd().openDirZ(path, .{ .iterate = true });
+    const stat = try statAt(std.Io.Dir.cwd(), path, true, &symlink);
+    const fd = try std.Io.Dir.cwd().openDir(main.io, path, .{ .iterate = true });
 
     const thread_storage = main.allocator.alloc(Thread, main.config.threads) catch unreachable;
     var state = State{ .threads = thread_storage };
@@ -369,9 +369,9 @@ pub fn scan(path: [:0]const u8) !void {
             t.thread = std.Thread.spawn(.{ .stack_size = 128 * 1024, .allocator = main.allocator }, Thread.run, .{t}) catch {
                 // Keep scanning with the threads that were created successfully.
                 state.threads = state.threads[0..active_threads];
-                state.queue_lock.lock();
-                state.queue_cond.broadcast();
-                state.queue_lock.unlock();
+                state.queue_lock.lockUncancelable(main.io);
+                state.queue_cond.broadcast(main.io);
+                state.queue_lock.unlock(main.io);
                 break;
             };
         }
@@ -383,7 +383,7 @@ pub fn scan(path: [:0]const u8) !void {
         } else {
             while (state.finished.load(.acquire) < active_threads) {
                 main.handleEvent(false, false);
-                std.Thread.sleep(10 * std.time.ns_per_ms);
+                main.io.sleep(.fromMilliseconds(10), .awake) catch {};
             }
             for (state.threads[0..active_threads]) |*t| t.thread.join();
         }

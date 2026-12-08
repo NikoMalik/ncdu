@@ -50,7 +50,7 @@ pub fn SwissTable(
         const ctrl_empty: i8 = -128;
         const ctrl_deleted: i8 = -2;
         const load_pct: usize = @intFromFloat(max_load_factor * 100);
-        const Mask = std.meta.Int(.unsigned, group_size);
+        const Mask = @Int(.unsigned, group_size);
 
         const Slot = struct { value: V };
         const Group = struct {
