@@ -101,7 +101,7 @@ const State = struct {
     queue_lock: std.Io.Mutex = .init,
     queue_cond: std.Io.Condition = .init,
 
-    threads: []Thread,
+    worker_count: usize,
     finished: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     waiting: usize = 0,
 
@@ -130,7 +130,7 @@ const State = struct {
 
         self.waiting += 1;
         while (self.queue_len.load(.monotonic) == 0) {
-            if (self.waiting == self.threads.len) {
+            if (self.waiting == self.worker_count) {
                 self.queue_cond.broadcast(main.io);
                 return null;
             }
@@ -297,7 +297,7 @@ const Thread = struct {
             t.stack.append(main.allocator, ndir) catch unreachable;
     }
 
-    fn run(t: *Thread) void {
+    fn run(t: *Thread, poll_ui: bool) void {
         defer t.stack.deinit(main.allocator);
         defer _ = t.state.finished.fetchAdd(1, .release);
         while (t.state.waitPop()) |dir| {
@@ -311,6 +311,8 @@ const Thread = struct {
                     t.sink.setDir(d.sink);
                     cur = d;
                 }
+                if (poll_ui and t.sink.files_seen.load(.monotonic) & 63 == 0)
+                    main.handleEvent(false, false);
 
                 const entry = d.it.next() catch blk: {
                     d.sink.setReadError(t.sink);
@@ -335,14 +337,14 @@ pub fn scan(path: [:0]const u8) !void {
     const fd = try std.Io.Dir.cwd().openDir(main.io, path, .{ .iterate = true });
 
     const thread_storage = main.allocator.alloc(Thread, main.config.threads) catch unreachable;
-    var state = State{ .threads = thread_storage };
+    var state = State{ .worker_count = thread_storage.len };
     defer main.allocator.free(thread_storage);
 
     const root = sink.createRoot(path, &stat);
     const dir = Dir.create(fd, stat.dev, exclude.getPatterns(path), root);
     _ = state.tryPush(dir);
 
-    for (sink_threads, state.threads) |*s, *t|
+    for (sink_threads, thread_storage) |*s, *t|
         t.* = .{ .sink = s, .state = &state };
 
     // Draw the scan screen before workers start. Otherwise a fast scan, or a
@@ -350,42 +352,28 @@ pub fn scan(path: [:0]const u8) !void {
     // hardlink-counting phase.
     main.handleEvent(false, true);
 
-    if (main.config.scan_ui == .none) {
-        var active_threads: usize = 1;
-        while (active_threads < state.threads.len) : (active_threads += 1) {
-            const t = &state.threads[active_threads];
-            t.thread = std.Thread.spawn(.{ .stack_size = 128 * 1024, .allocator = main.allocator }, Thread.run, .{t}) catch {
-                // Keep scanning with the threads that were created successfully.
-                state.threads = state.threads[0..active_threads];
-                break;
-            };
-        }
-        state.threads[0].run();
-        for (state.threads[1..]) |*t| t.thread.join();
-    } else {
-        var active_threads: usize = 0;
-        while (active_threads < state.threads.len) : (active_threads += 1) {
-            const t = &state.threads[active_threads];
-            t.thread = std.Thread.spawn(.{ .stack_size = 128 * 1024, .allocator = main.allocator }, Thread.run, .{t}) catch {
-                // Keep scanning with the threads that were created successfully.
-                state.threads = state.threads[0..active_threads];
-                state.queue_lock.lockUncancelable(main.io);
-                state.queue_cond.broadcast(main.io);
-                state.queue_lock.unlock(main.io);
-                break;
-            };
-        }
+    const first_worker: usize = @intFromBool(main.config.scan_ui == .none);
+    fastmem.assert(thread_storage.len >= 1);
+    var spawned: usize = 0;
+    for (thread_storage[first_worker..]) |*t| {
+        t.thread = std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024, .allocator = main.allocator }, Thread.run, .{ t, false }) catch {
+            state.queue_lock.lockUncancelable(main.io);
+            state.worker_count = @max(1, first_worker + spawned);
+            state.queue_cond.broadcast(main.io);
+            state.queue_lock.unlock(main.io);
+            break;
+        };
+        spawned += 1;
+    }
 
-        if (active_threads == 0) {
-            // If no worker can be created, fall back to scanning on the UI thread.
-            state.threads = state.threads[0..1];
-            state.threads[0].run();
-        } else {
-            while (state.finished.load(.acquire) < active_threads) {
-                main.handleEvent(false, false);
-                main.io.sleep(.fromMilliseconds(10), .awake) catch {};
-            }
-            for (state.threads[0..active_threads]) |*t| t.thread.join();
+    if (main.config.scan_ui == .none or spawned == 0) {
+        thread_storage[0].run(main.config.scan_ui != .none);
+    } else {
+        while (state.finished.load(.acquire) < spawned) {
+            main.handleEvent(false, false);
+            main.io.sleep(.fromMilliseconds(10), .awake) catch {};
         }
     }
+    fastmem.assert(spawned <= thread_storage.len - first_worker);
+    for (thread_storage[first_worker..][0..spawned]) |*t| t.thread.join();
 }

@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Yorhel <projects@yorhel.nl>
 # SPDX-License-Identifier: MIT
 
+3.2 - 2026-12-14
+	- Fix scan progress getting stuck on "(waiting)"
+	- Set the scan thread stack size to 2 MiB and disable the alternate signal stack
+
 3.1 - 2026-12-08
 	- Requires Zig 0.17
 	- Drop support for Zig 0.14 and 0.15

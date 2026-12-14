@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Yorhel <projects@yorhel.nl>
 // SPDX-License-Identifier: MIT
 
-pub const program_version = "3.1";
+pub const program_version = "3.2";
+pub const std_options: std.Options = .{ .signal_stack_size = null };
 
 const std = @import("std");
 const model = @import("model.zig");
